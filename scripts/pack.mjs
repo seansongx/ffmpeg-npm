@@ -61,11 +61,19 @@ async function readJson(file, fallback) {
 
 // ---------- 下载与解压 ----------
 
+// 本次运行中已经核对过 SHA-256 的缓存文件：多个包共用同一个上游文件时不必重复计算。
+const verifiedDownloads = new Set();
+
 // 用 curl 下载：遵循系统代理环境变量，支持重试。先写 .part，大小和 SHA-256 都对上才改名。
 async function download(url, dest, expected, { force = false } = {}) {
+  if (!force && verifiedDownloads.has(dest)) {
+    console.log(`  已缓存 ${rel(dest)}`);
+    return;
+  }
   if (!force && existsSync(dest)) {
     if ((await hashFile(dest)) === expected.sha256) {
       console.log(`  已缓存 ${rel(dest)}`);
+      verifiedDownloads.add(dest);
       return;
     }
     await rm(dest);
@@ -82,6 +90,7 @@ async function download(url, dest, expected, { force = false } = {}) {
     throw new Error(`文件不符（${url}）：期望 ${expected.size} 字节 ${expected.sha256}，实际 ${size} 字节 ${actual}`);
   }
   await rename(part, dest);
+  if (!force) verifiedDownloads.add(dest);
 }
 
 async function downloadText(url, dest) {
@@ -109,7 +118,27 @@ async function extract(archive, dest) {
   if (bsdtar) return run(bsdtar, ['-xf', archive, '-C', dest]);
   if (archive.endsWith('.zip')) return run('unzip', ['-q', archive, '-d', dest]);
   if (archive.endsWith('.7z')) return run('7z', ['x', '-y', `-o${dest}`, archive], { stdio: ['ignore', 'ignore', 'inherit'] });
-  throw new Error('找不到解压工具：请安装 bsdtar（libarchive），或 unzip 和 7z');
+  // 没有 bsdtar 时（如 GitHub 的 Ubuntu 运行器），tar.xz 等交给系统自带的 tar。
+  if (/\.(tar(\.[a-z0-9]+)?|tgz|txz)$/.test(archive)) return run('tar', ['-xf', archive, '-C', dest]);
+  throw new Error('找不到解压工具：请安装 bsdtar（libarchive），或 unzip、7z 和 tar');
+}
+
+// Windows 和 Linux 的 ffmpeg、ffprobe 在同一个压缩包里：每个压缩包只解压一次，打包结束后统一删除。
+const extracted = new Map();
+
+async function extractOnce(archive) {
+  if (!extracted.has(archive)) {
+    const dest = join(workDir, `extract-${basename(dirname(archive))}`);
+    console.log(`  解压 ${rel(archive)}`);
+    await extract(archive, dest);
+    extracted.set(archive, dest);
+  }
+  return extracted.get(archive);
+}
+
+async function removeExtracted() {
+  for (const dest of extracted.values()) await rm(dest, { recursive: true, force: true });
+  extracted.clear();
 }
 
 async function findFile(dir, name) {
@@ -186,8 +215,7 @@ async function packPlatform(tool, platform) {
   const archive = join(cacheDir, upstream.sha256.slice(0, 12), basename(new URL(upstream.url).pathname));
   await download(upstream.url, archive, upstream);
 
-  const extractDir = join(workDir, `${tool}-${platform}-extract`);
-  await extract(archive, extractDir);
+  const extractDir = await extractOnce(archive);
   const binary = await findFile(extractDir, exeName(tool, platform));
   const { license, configuration } = await inspectBinary(binary);
   console.log(`  许可证 ${license}，必需编译选项齐全`);
@@ -197,7 +225,6 @@ async function packPlatform(tool, platform) {
   await rm(pkgDir, { recursive: true, force: true });
   await mkdir(join(pkgDir, 'bin'), { recursive: true });
   await copyFile(binary, join(pkgDir, binaryPath));
-  await rm(extractDir, { recursive: true, force: true });
   await copyFile(await licenseText(license), join(pkgDir, 'LICENSE'));
 
   const binaryInfo = { sha256: await hashFile(join(pkgDir, binaryPath)), size: (await stat(join(pkgDir, binaryPath))).size };
@@ -273,13 +300,25 @@ npm install ${name}
 
 ## Use from Node.js
 
+ES modules:
+
 \`\`\`js
-const { execFileSync } = require('node:child_process');
-const { path } = require('${name}');
-// or: import { path } from '${name}';
+import { execFileSync } from 'node:child_process';
+import { path } from '${name}';
 
 console.log(execFileSync(path, ['-version']).toString());
 \`\`\`
+
+CommonJS:
+
+\`\`\`js
+const { execFileSync } = require('node:child_process');
+const { path } = require('${name}');
+
+console.log(execFileSync(path, ['-version']).toString());
+\`\`\`
+
+Both entry points export the same \`path\`, \`version\`, \`manifest\` and \`platformKey\`, with TypeScript types included.
 
 \`path\` is \`null\` on unsupported platforms or when optional dependencies were skipped (for example \`npm install --omit=optional\`). \`version\` gives the FFmpeg version, and \`platformKey()\` the manifest key for the current platform.
 
@@ -288,16 +327,17 @@ In Electron, unpack the platform package from the asar archive (for example \`as
 ## Download at runtime
 
 \`\`\`js
-const manifest = require('${name}/manifest.json');
-const key = \`\${process.platform}-\${process.arch}\`;
-const entry = manifest.platforms[manifest.aliases[key] ?? key];
+import { manifest, platformKey } from '${name}';
+// or: const { manifest, platformKey } = require('${name}');
+
+const entry = manifest.platforms[platformKey()]; // platformKey() is null on unsupported platforms
 
 entry.urls;   // tarball URLs, npmmirror first, then npmjs; all serve the same file
 entry.sha256; // verify the downloaded tarball before extracting
 entry.binary; // path of the binary inside the package; inside the tarball it is under "package/"
 \`\`\`
 
-The manifest also lists \`size\`, \`binarySha256\` and the matching Rust target triples. On macOS and Linux, set the executable bit after extracting if your extractor drops it.
+The same file can be read without loading the package, as \`${name}/manifest.json\`; there, look up \`\${process.platform}-\${process.arch}\` in \`manifest.aliases\` first. The manifest also lists \`size\`, \`binarySha256\` and the matching Rust target triples. On macOS and Linux, set the executable bit after extracting if your extractor drops it.
 
 ## Platforms
 
@@ -379,6 +419,14 @@ async function packMain(tool, manifest) {
 // ---------- 命令 ----------
 
 async function commandPack(options) {
+  try {
+    await packAll(options);
+  } finally {
+    await removeExtracted();
+  }
+}
+
+async function packAll(options) {
   const release = await readJson(releasePath, { packageVersion: config.packageVersion, tarballs: [] });
   if (release.packageVersion !== config.packageVersion) Object.assign(release, { packageVersion: config.packageVersion, tarballs: [] });
   const record = (item) => {
@@ -434,12 +482,16 @@ async function commandVerify(options) {
   for (const item of items) {
     console.log(`\n[${item.package}@${item.version}]`);
     for (const [index, url] of item.urls.entries()) {
+      // 核对完就删除，不在缓存里留一份全部 tarball。
+      const dest = join(cacheDir, 'verify', `${index}-${item.file}`);
       try {
-        await download(url, join(cacheDir, 'verify', `${index}-${item.file}`), item, { force: true });
+        await download(url, dest, item, { force: true });
         console.log(`  一致 ${url}`);
       } catch (error) {
         failed += 1;
         console.error(`  失败 ${url}\n    ${error.message}`);
+      } finally {
+        await rm(dest, { force: true });
       }
     }
   }

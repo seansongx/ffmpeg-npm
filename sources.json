@@ -2,7 +2,7 @@
   "ffmpegVersion": "9.0.2",
   "packageVersion": "9.0.1",
   "scope": "@seankit",
-  "repository": "https://github.com/xsong13/ffmpeg-npm",
+  "repository": "https://github.com/seansongx/ffmpeg-npm",
   "tools": ["ffmpeg", "ffprobe"],
   "registries": [
     "https://registry.npmmirror.com",

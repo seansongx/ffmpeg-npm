@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 发布到 npm（需要仓库密钥 NPM_TOKEN；须打包全部工具和平台）
+        description: 发布到 npm（只能在 main 上；须打包全部工具和平台）
         type: boolean
         default: false
       tool:
@@ -20,8 +20,9 @@ on:
         default: all
         options: [all, win32-x64, darwin-arm64, darwin-x64, linux-x64, linux-arm64]
 
+# contents: write 用于发布后推送版本标签；id-token: write 用于来源证明和 Trusted Publishing。
 permissions:
-  contents: read
+  contents: write
   id-token: write
 
 concurrency:
@@ -33,18 +34,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
           registry-url: https://registry.npmjs.org
-
-      - name: 安装 bsdtar
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libarchive-tools
 
       - name: 测试
         run: npm test
+
+      # 试打包和正式发布各运行一次，上游文件不必下载两遍。缓存的文件使用前仍会核对 SHA-256。
+      - name: 缓存上游文件
+        uses: actions/cache@v6
+        with:
+          path: .cache
+          key: upstream-${{ hashFiles('sources.json') }}-${{ inputs.tool }}-${{ inputs.platform }}
+          restore-keys: upstream-${{ hashFiles('sources.json') }}-
 
       - name: 下载上游构建并打包
         env:
@@ -54,6 +60,10 @@ jobs:
         run: |
           if [ "$PUBLISH" = "true" ] && { [ "$TOOL" != "all" ] || [ "$PLATFORM" != "all" ]; }; then
             echo "::error::发布时必须打包全部工具和平台"
+            exit 1
+          fi
+          if [ "$PUBLISH" = "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::只能从 main 分支发布，当前是 $GITHUB_REF"
             exit 1
           fi
           args=()
@@ -69,7 +79,7 @@ jobs:
             console.log(["| 包 | 版本 | 大小 | SHA-256 |", "| --- | --- | --- | --- |", ...rows].join("\n"));
           ' >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: npm-manifests
           path: dist/*.json
@@ -118,3 +128,15 @@ jobs:
       - name: 核对 npmmirror 与 npmjs 上的文件
         if: inputs.publish
         run: npm run verify
+
+      # 记下每个 npm 版本对应的提交。重新运行发布时标签已存在，跳过。
+      - name: 打版本标签
+        if: inputs.publish
+        run: |
+          tag="v$(node -p "require('./sources.json').packageVersion")"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
+            echo "标签 $tag 已存在，跳过"
+          else
+            git tag "$tag"
+            git push origin "$tag"
+          fi

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { gunzipSync } from 'node:zlib';
-import { detectLicense, extractConfiguration, TAR_MTIME, tarballName, tarballUrls, writeTarball } from '../scripts/lib.mjs';
+import { detectLicense, extractConfiguration, GZIP_OS_UNIX, TAR_MTIME, tarballName, tarballUrls, writeTarball } from '../scripts/lib.mjs';
 
 function readTar(buffer) {
   const entries = [];
@@ -81,6 +81,14 @@ describe('writeTarball', () => {
     const second = await writeTarball(files(), join(dir, 'out', 'd.tgz'));
     assert.equal(first.sha256, second.sha256);
     assert.match(first.integrity, /^sha512-[A-Za-z0-9+/]+=*$/);
+  });
+
+  // zlib 在不同系统上写入不同的操作系统代码，固定后各系统生成的文件才相同。
+  it('writes the same gzip header on every operating system', async () => {
+    const out = join(dir, 'out', 'e.tgz');
+    await writeTarball(files(), out);
+    const header = (await readFile(out)).subarray(0, 10);
+    assert.equal(header.toString('hex'), `1f8b08000000000002${GZIP_OS_UNIX.toString(16).padStart(2, '0')}`);
   });
 });
 

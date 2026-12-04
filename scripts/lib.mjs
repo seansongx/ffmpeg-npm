@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGzip, constants as zlibConstants } from 'node:zlib';
 
@@ -173,8 +173,23 @@ async function* tarStream(files) {
   yield Buffer.alloc(1024);
 }
 
+// gzip 头第 10 个字节是操作系统代码，zlib 按运行平台填写（Linux 3、Windows 10、macOS 19）。
+// 固定为 3（Unix），在哪个系统上打包都得到相同的文件。
+export const GZIP_OS_UNIX = 3;
+
+function fixGzipOs() {
+  let offset = 0;
+  return new Transform({
+    transform(chunk, _encoding, callback) {
+      if (offset <= 9 && offset + chunk.length > 9) chunk[9 - offset] = GZIP_OS_UNIX;
+      offset += chunk.length;
+      callback(null, chunk);
+    },
+  });
+}
+
 // 直接写 ustar + gzip，而不是调用 npm pack：在 Windows 上打包时也能给 macOS/Linux 可执行文件写入 0755，
-// 条目顺序和时间戳固定。npm publish <tgz> 发布的就是这个文件本身。
+// 条目顺序、时间戳和 gzip 头都固定。npm publish <tgz> 发布的就是这个文件本身。
 // files: [{ path: 'bin/ffmpeg', source: 绝对路径, mode: 0o755 }]，package.json 排在最前。
 export async function writeTarball(files, outFile) {
   await mkdir(dirname(outFile), { recursive: true });
@@ -184,6 +199,7 @@ export async function writeTarball(files, outFile) {
   await pipeline(
     Readable.from(tarStream(sorted), { objectMode: false }),
     createGzip({ level: zlibConstants.Z_BEST_COMPRESSION }),
+    fixGzipOs(),
     createWriteStream(outFile),
   );
   return {

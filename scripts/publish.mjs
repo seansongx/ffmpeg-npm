@@ -5,7 +5,8 @@
 //   node scripts/publish.mjs sync           让 npmmirror 立即同步全部包
 //   node scripts/publish.mjs wait-mirror    等 npmmirror 能下载到全部 tarball，最多 30 分钟
 //
-// 发布需要 NODE_AUTH_TOKEN（GitHub Actions 中来自仓库密钥 NPM_TOKEN）。在 GitHub Actions 中会附带来源证明（provenance）。
+// 发布凭据二选一：NODE_AUTH_TOKEN（GitHub Actions 中来自仓库密钥 NPM_TOKEN），或在 npmjs.com 为每个包配置
+// Trusted Publishing（OIDC，不需要令牌）。在 GitHub Actions 中会附带来源证明（provenance）。
 
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -19,8 +20,14 @@ const distDir = join(root, 'dist');
 const releasePath = join(distDir, 'release.json');
 const isWindows = process.platform === 'win32';
 
+// Windows 上 npm 是 .cmd 文件，只能经 cmd.exe 运行：把每个参数加上引号拼成一条命令，带空格的路径才不会被拆开。
 function npm(args, options = {}) {
-  return spawnSync(isWindows ? 'npm.cmd' : 'npm', args, { encoding: 'utf8', shell: isWindows, ...options });
+  if (!isWindows) return spawnSync('npm', args, { encoding: 'utf8', ...options });
+  const quoted = args.map((arg) => {
+    if (/["%]/.test(arg)) throw new Error(`npm 参数中不能有引号或百分号：${arg}`);
+    return `"${arg}"`;
+  });
+  return spawnSync(`npm ${quoted.join(' ')}`, { encoding: 'utf8', shell: true, ...options });
 }
 
 async function readRelease() {
@@ -34,11 +41,12 @@ function isPublished(item) {
 }
 
 async function commandPublish() {
-  if (process.env.GITHUB_ACTIONS === 'true' && !process.env.NODE_AUTH_TOKEN) {
-    throw new Error('缺少 NODE_AUTH_TOKEN：请在仓库 Settings → Secrets and variables → Actions 中添加 NPM_TOKEN');
+  const inActions = process.env.GITHUB_ACTIONS === 'true';
+  if (inActions && !process.env.NODE_AUTH_TOKEN) {
+    console.log('未设置 NPM_TOKEN：改用 Trusted Publishing（OIDC），需要已在 npmjs.com 为每个包登记本仓库的 release.yml。');
   }
   const release = await readRelease();
-  const provenance = process.env.GITHUB_ACTIONS === 'true' ? ['--provenance'] : [];
+  const provenance = inActions ? ['--provenance'] : [];
   for (const item of release.tarballs) {
     const label = `${item.package}@${item.version}`;
     if (isPublished(item)) {
@@ -53,7 +61,7 @@ async function commandPublish() {
 }
 
 function mirrorReady(url) {
-  const result = spawnSync('curl', ['-fsSIL', '--max-time', '60', '-o', process.platform === 'win32' ? 'NUL' : '/dev/null', url]);
+  const result = spawnSync('curl', ['-fsSIL', '--max-time', '60', '-o', isWindows ? 'NUL' : '/dev/null', url]);
   return result.status === 0;
 }
 
