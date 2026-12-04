@@ -1,6 +1,6 @@
 {
   "ffmpegVersion": "9.0.2",
-  "packageVersion": "9.0.1",
+  "packageVersion": "9.0.2",
   "scope": "@seankit",
   "repository": "https://github.com/seansongx/ffmpeg-npm",
   "tools": ["ffmpeg", "ffprobe"],
